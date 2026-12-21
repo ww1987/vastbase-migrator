@@ -1,0 +1,147 @@
+package com.vastbase.migrator.migrate;
+
+import com.vastbase.migrator.common.ApiResponse;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/migrate-tasks")
+public class MigrateController {
+
+    private final MigrateService migrateService;
+
+    public MigrateController(MigrateService migrateService) {
+        this.migrateService = migrateService;
+    }
+
+    public static class CreateRequest {
+        private Long sourceConnId;
+        private Long targetConnId;
+        private String schemaName;
+        private List<String> selectedTables;
+        private List<String> excludedTables;
+        private Integer parallelism;
+        private Boolean cleanBeforeRestore;
+
+        public Long getSourceConnId() {
+            return sourceConnId;
+        }
+
+        public void setSourceConnId(Long sourceConnId) {
+            this.sourceConnId = sourceConnId;
+        }
+
+        public Long getTargetConnId() {
+            return targetConnId;
+        }
+
+        public void setTargetConnId(Long targetConnId) {
+            this.targetConnId = targetConnId;
+        }
+
+        public String getSchemaName() {
+            return schemaName;
+        }
+
+        public void setSchemaName(String schemaName) {
+            this.schemaName = schemaName;
+        }
+
+        public List<String> getSelectedTables() {
+            return selectedTables;
+        }
+
+        public void setSelectedTables(List<String> selectedTables) {
+            this.selectedTables = selectedTables;
+        }
+
+        public List<String> getExcludedTables() {
+            return excludedTables;
+        }
+
+        public void setExcludedTables(List<String> excludedTables) {
+            this.excludedTables = excludedTables;
+        }
+
+        public Integer getParallelism() {
+            return parallelism;
+        }
+
+        public void setParallelism(Integer parallelism) {
+            this.parallelism = parallelism;
+        }
+
+        public Boolean getCleanBeforeRestore() {
+            return cleanBeforeRestore;
+        }
+
+        public void setCleanBeforeRestore(Boolean cleanBeforeRestore) {
+            this.cleanBeforeRestore = cleanBeforeRestore;
+        }
+    }
+
+    @PostMapping
+    public ApiResponse<Map<String, Object>> create(@RequestBody CreateRequest req) {
+        MigrateService.CreateResult result = migrateService.create(
+                req.getSourceConnId(), req.getTargetConnId(), req.getSchemaName(),
+                req.getSelectedTables(), req.getExcludedTables(),
+                req.getParallelism(), req.getCleanBeforeRestore());
+        if (!result.passed()) {
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("items", result.items());
+            return ApiResponse.error(4001, "预检未通过", data);
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("migrateTaskId", result.migrateTaskId());
+        data.put("items", result.items());
+        return ApiResponse.ok(data);
+    }
+
+    @GetMapping
+    public ApiResponse<List<Map<String, Object>>> list() {
+        return ApiResponse.ok(migrateService.list());
+    }
+
+    @GetMapping("/source-tables")
+    public ApiResponse<List<Map<String, Object>>> sourceTables(@RequestParam long sourceConnId,
+                                                              @RequestParam String schemaName) {
+        return ApiResponse.ok(migrateService.listSourceTables(sourceConnId, schemaName));
+    }
+
+    @GetMapping("/{id}/progress")
+    public ApiResponse<Map<String, Object>> progress(@PathVariable long id) {
+        return ApiResponse.ok(migrateService.progress(id));
+    }
+
+    @GetMapping("/{id}/logs")
+    public ApiResponse<com.vastbase.migrator.infra.command.CommandRunner.LogChunk> logs(
+            @PathVariable long id,
+            @RequestParam String file,
+            @RequestParam(defaultValue = "0") long offset) {
+        return ApiResponse.ok(migrateService.readLog(id, file, offset));
+    }
+
+    @PostMapping("/{id}/start")
+    public ApiResponse<Map<String, Long>> start(@PathVariable long id) {
+        return ApiResponse.ok(Map.of("taskId", migrateService.start(id)));
+    }
+
+    @PostMapping("/{id}/retry")
+    public ApiResponse<Map<String, Long>> retry(@PathVariable long id) {
+        return ApiResponse.ok(Map.of("taskId", migrateService.retry(id)));
+    }
+
+    @PostMapping("/{id}/retry-table")
+    public ApiResponse<Map<String, Long>> retryTable(@PathVariable long id, @RequestParam String table) {
+        return ApiResponse.ok(Map.of("taskId", migrateService.retryTable(id, table)));
+    }
+}

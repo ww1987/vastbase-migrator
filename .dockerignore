@@ -1,0 +1,17 @@
+.git
+.idea
+.vscode
+.trae
+.screenshots
+frontend
+dist
+src
+specs
+data
+staging
+reports
+target/*
+!target/vastbase-migrator-*.jar
+*.log
+*.md
+*.html

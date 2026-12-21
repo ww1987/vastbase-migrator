@@ -1,0 +1,25 @@
+# 运行时生成目录
+data/
+staging/
+reports/
+target/
+
+# 前端
+frontend/node_modules/
+frontend/dist/
+frontend/node/
+# vite 构建产物（由 mvn package 自动生成）
+src/main/resources/static/
+
+# 本地打包、截图与设计/审计中间产物
+dist/
+.screenshots/
+audit-report.html
+F-12-object-snapshot-design.html
+
+# IDE、本地工具与日志
+*.log
+.idea/
+*.iml
+.vscode/
+.trae/

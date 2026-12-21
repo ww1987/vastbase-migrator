@@ -1,0 +1,45 @@
+server:
+  port: 8080
+  # 默认仅本机监听，避免无鉴权接口与连接测试被外部网络直接访问；需要远程访问时显式设置 SERVER_ADDRESS
+  address: ${SERVER_ADDRESS:127.0.0.1}
+
+spring:
+  application:
+    name: vastbase-migrator
+  datasource:
+    url: jdbc:h2:file:./data/vastbase-migrator;MODE=PostgreSQL
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+  sql:
+    init:
+      mode: always
+      schema-locations: classpath:schema.sql
+
+app:
+  staging-root: ./staging
+  reports-root: ./reports
+  # 随部署包分发的 Vastbase 客户端工具：tools/windows-x64 或 tools/linux-x64
+  tools-root: ./tools
+  # 数据库服务器现有安装目录（读取同名环境变量 GAUSSHOME）：优先使用 $GAUSSHOME/bin/vb_dump、vb_restore
+  gausshome: ${GAUSSHOME:}
+  # 可选：单独显式指定工具路径，优先级最高（为空则按 GAUSSHOME → 内置目录 → PATH 解析）
+  vb-dump-path: ${VB_DUMP_PATH:}
+  vb-restore-path: ${VB_RESTORE_PATH:}
+  excluded-schemas: []
+
+# 二阶段：数据迁移命令模板与校验参数（已按 Vastbase G100 实测语法校准）
+migrate:
+  # vb_dump 数据库名为末尾位置参数（不支持 -d）；--pipeline 从 stdin 读取密码；--no-synchronized-snapshots 规避 Vastbase G100 并行 dump 快照导入失败；
+  # -a 仅导出数据（表结构由阶段一保证），restore 前由程序清空目标表实现覆盖，避免 --clean 连带 DROP SCHEMA 破坏排除表
+  # includeArgs：页面勾选迁移表时按表生成多个 -t schema.table；未勾选时为空，由 excludeArgs 的 -T 控制排除表
+  dump-template: "{vbDumpPath} -h {host} -p {port} -U {user} -Fd -j {parallelism} --no-synchronized-snapshots -a -f {dumpDir} -n {schema} {includeArgs} {excludeArgs} --pipeline {database}"
+  restore-template: "{vbRestorePath} -h {host} -p {port} -U {user} -d {database} -Fd -j {parallelism} -n {schema} -a -e {listArgs} --pipeline {dumpDir}"
+  restore-table-template: "{vbRestorePath} -h {host} -p {port} -U {user} -d {database} -Fd -j 1 -n {schema} -a -e {listArgs} -t {table} --pipeline {dumpDir}"
+  clean-flag: "--clean"
+  dump-timeout-seconds: 0
+  restore-timeout-seconds: 0
+  verify-parallelism: 4
+  default-shard-count: 8
+  default-sample-ratio: 0.1
+  default-top-n: 5
