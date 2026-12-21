@@ -6,6 +6,7 @@
 [![Spring Boot](https://img.shields.io/badge/Spring%20Boot-3.4.5-6DB33F?logo=springboot&logoColor=white)](https://spring.io/projects/spring-boot)
 [![Vue](https://img.shields.io/badge/Vue-3-4FC08D?logo=vue.js&logoColor=white)](https://vuejs.org/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/compose/)
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 ## 项目简介
 
@@ -305,4 +306,20 @@ mvn test -Dskip.installnodenpm=true -Dskip.npm=true
 
 ## 许可证
 
-本项目暂未声明开源许可证。如计划公开分发，请先补充 `LICENSE` 文件。
+本项目采用 [Apache License 2.0](LICENSE) 开源，Copyright 2026 vastbase-migrator contributors。
+
+### 第三方组件与许可
+
+本项目依赖及随仓库分发（`lib/`）的第三方组件遵循其各自许可证，与本项目许可证相互独立：
+
+| 组件 | 许可 | 说明 |
+|---|---|---|
+| Spring Boot / Spring Framework | Apache-2.0 | 后端框架（Maven 依赖） |
+| H2 Database Engine | MPL 2.0 / EPL 1.0 双许可 | 工具自身存储（Maven 依赖） |
+| PostgreSQL JDBC Driver | BSD-2-Clause | 源库/目标库 JDBC 访问 |
+| openGauss JDBC Driver（`lib/opengauss-jdbc-5.0.0-og.jar`） | PostgreSQL License（BSD 风格） | 驱动兜底加载，jar 内保留原始 LICENSE |
+| JLine 3 | BSD-3-Clause | TUI 终端界面 |
+| Vue 3 / Vue Router / Element Plus / Axios / Vite | MIT | 前端界面与构建 |
+| Vastbase G100 及 `vb_dump` / `vb_restore` | 海量数据商业许可 | 不随本仓库分发，由使用方自行安装并取得授权 |
+
+以上第三方许可均为宽松许可，与本项目采用的 Apache-2.0 兼容，各组件仍受其原始许可约束。本项目 Apache-2.0 许可**不授予**任何第三方软件（包括 Vastbase 数据库及客户端工具）的使用授权；商业使用或再分发前，请自行确认已取得 Vastbase 等第三方软件的合法授权，并遵守各组件许可条款。
