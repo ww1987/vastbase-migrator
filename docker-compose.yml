@@ -9,13 +9,13 @@ services:
     environment:
       SERVER_ADDRESS: 0.0.0.0
       TZ: Asia/Shanghai
-      # 需要直接使用数据库服务器上的 vb_dump/vb_restore 时，挂载 GAUSSHOME 并设置：
-      # GAUSSHOME: /opt/gausshome
+      # 使用挂载的 Vastbase 客户端工具（vb_dump / vb_restore），宿主机目录通过 VB_GAUSSHOME_HOST 指定
+      GAUSSHOME: /home/vastbase/local/vastbase
     volumes:
       - vastbase-migrator-data:/app/data
       - vastbase-migrator-staging:/app/staging
       - vastbase-migrator-reports:/app/reports
-      # - /path/to/vastbase:/opt/gausshome:ro
+      - ${VB_GAUSSHOME_HOST:-./tools/linux-x64}:/home/vastbase/local/vastbase:ro
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080' 2>/dev/null || exit 1"]
       interval: 30s
