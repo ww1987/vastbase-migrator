@@ -108,14 +108,15 @@ public class PrecheckService {
             if (excludedTables != null) {
                 excludedTables.forEach(sizes::remove);
             }
-            long required = sizes.values().stream().mapToLong(Long::longValue).sum();
+            // 磁盘预算分批迁移：批内 dump 完成后逐表 restore 并清理，至少需容纳最大单表
+            long required = sizes.values().stream().mapToLong(Long::longValue).max().orElse(0L);
             Path root = stagingManager.getStagingRoot();
             Files.createDirectories(root);
             long usable = Files.getFileStore(root).getUsableSpace();
             boolean passed = usable >= required;
             String detail = passed
-                    ? "预计需要约 " + humanSize(required) + "，staging 剩余 " + humanSize(usable)
-                    : "预计需要约 " + humanSize(required) + "，staging 剩余 " + humanSize(usable)
+                    ? "磁盘预算分批迁移，最大单表估算约 " + humanSize(required) + "，staging 剩余 " + humanSize(usable)
+                    : "磁盘预算分批迁移，最大单表估算约 " + humanSize(required) + "，staging 剩余 " + humanSize(usable)
                     + "，缺口约 " + humanSize(Math.max(0, required - usable));
             return new CheckItem("DISK_SPACE", passed, detail);
         } catch (Exception e) {

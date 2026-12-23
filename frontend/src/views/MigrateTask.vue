@@ -137,6 +137,15 @@
                 placeholder="输入表名关键字模糊搜索，可多次搜索，已选表不会清空"
               />
               <el-button size="small" :loading="tablesLoading" @click="loadSourceTables">刷新表列表</el-button>
+              <el-upload
+                ref="excelUploadRef"
+                accept=".xls,.xlsx"
+                :show-file-list="false"
+                :auto-upload="false"
+                :on-change="handleExcelChange"
+              >
+                <el-button size="small" :loading="excelImporting">上传 Excel 选表</el-button>
+              </el-upload>
             </div>
             <div class="table-picker-meta">
               <span>已选 {{ selectedTables.length }} 张</span>
@@ -234,7 +243,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
 import {
-  createMigrateTask, getMigrateLog, getMigrateProgress, listMigrateTasks,
+  createMigrateTask, getMigrateLog, getMigrateProgress, importExcelTables, listMigrateTasks,
   listSourceTables, retryMigrateTable, retryMigrateTask, startMigrateTask
 } from '../api/migrate'
 import { createVerifyTask } from '../api/verify'
@@ -268,6 +277,8 @@ const selectedTables = ref([])
 const tableKeyword = ref('')
 const tablesLoading = ref(false)
 const tablesError = ref('')
+const excelImporting = ref(false)
+const excelUploadRef = ref(null)
 const createForm = reactive({
   sourceConnId: null, targetConnId: null, schemaName: '',
   parallelism: 8, cleanBeforeRestore: true
@@ -401,6 +412,45 @@ async function loadSourceTables() {
   }
 }
 
+async function handleExcelChange(uploadFile) {
+  const raw = uploadFile && uploadFile.raw
+  if (!raw) return
+  if (!createForm.sourceConnId) {
+    ElMessage.warning('请先选择源库连接')
+    excelUploadRef.value?.clearFiles?.()
+    return
+  }
+  const schema = createForm.schemaName.trim()
+  if (!schema) {
+    ElMessage.warning('请先填写 schema')
+    excelUploadRef.value?.clearFiles?.()
+    return
+  }
+  if (!/\.(xls|xlsx)$/i.test(raw.name || '')) {
+    ElMessage.warning('仅支持 .xls 或 .xlsx 格式的 Excel 文件')
+    excelUploadRef.value?.clearFiles?.()
+    return
+  }
+  excelImporting.value = true
+  try {
+    const res = await importExcelTables(raw, createForm.sourceConnId, schema)
+    const matched = res.matched || []
+    const ignored = res.ignored || []
+    selectedTables.value = [...matched]
+    if (ignored.length) {
+      const preview = ignored.slice(0, 5).join('、')
+      ElMessage.warning(`已勾选匹配的 ${matched.length} 张表，忽略 ${ignored.length} 个未匹配项：${preview}${ignored.length > 5 ? ' 等' : ''}`)
+    } else {
+      ElMessage.success(`已勾选匹配的 ${matched.length} 张表`)
+    }
+  } catch (e) {
+    // 错误提示已由 axios 拦截器统一展示
+  } finally {
+    excelImporting.value = false
+    excelUploadRef.value?.clearFiles?.()
+  }
+}
+
 function scheduleLoadTables(resetSelection) {
   if (tableLoadTimer) {
     clearTimeout(tableLoadTimer)
@@ -505,7 +555,7 @@ async function retry(row) {
 
 async function retryTable(row, tableRow) {
   try {
-    await ElMessageBox.confirm(`确认从 staging dump 产物单表重导 ${tableRow.tableName}？`, '单表重导', { type: 'warning' })
+    await ElMessageBox.confirm(`确认重新 dump 并导入表 ${tableRow.tableName}？`, '单表重导', { type: 'warning' })
   } catch {
     return
   }

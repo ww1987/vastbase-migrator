@@ -351,7 +351,7 @@ public class MigrateDetailScreen extends Screen {
             return;
         }
         String tableName = Ui.str(pageTables.get(idx).get("tableName"));
-        app.confirm("单表重导", "确认从 staging dump 产物单表重导 " + tableName + "？", () -> {
+        app.confirm("单表重导", "确认重新 dump 并导入表 " + tableName + "？", () -> {
             try {
                 long taskId = app.bean(MigrateService.class).retryTable(migrateTaskId, tableName);
                 app.toast("单表重导已提交：全局任务 #" + taskId);

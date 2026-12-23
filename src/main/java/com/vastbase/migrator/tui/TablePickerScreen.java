@@ -1,11 +1,15 @@
 package com.vastbase.migrator.tui;
 
+import com.vastbase.migrator.migrate.ExcelTableImportService;
 import com.vastbase.migrator.migrate.MigrateService;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -39,7 +43,7 @@ public class TablePickerScreen extends Screen {
 
     @Override
     public String help() {
-        return "↑↓ 选择  空格/Enter 勾选  / 搜索  C 清空已选  S 确认  R 刷新  Esc 取消";
+        return "↑↓ 选择  空格/Enter 勾选  / 搜索  I 导入Excel  C 清空已选  S 确认  R 刷新  Esc 取消";
     }
 
     @Override
@@ -106,6 +110,8 @@ public class TablePickerScreen extends Screen {
                 keyword = input == null ? "" : input.trim();
                 rebuild();
             }));
+        } else if (key.isCharIgnoreCase('i')) {
+            importExcel();
         } else if (key.isChar(' ') || key.is(Key.Kind.ENTER)) {
             toggleCurrent();
         } else if (key.isCharIgnoreCase('c')) {
@@ -116,6 +122,46 @@ public class TablePickerScreen extends Screen {
             app.pop();
             onConfirm.accept(picked);
         }
+    }
+
+    private void importExcel() {
+        app.push(new PromptScreen("导入 Excel 选表",
+                "本机 Excel 文件路径（取第一个 sheet 第一列，匹配项覆盖当前已选）：", "", input -> {
+                    String raw = input == null ? "" : input.trim();
+                    if (raw.isEmpty()) {
+                        app.toastError("Excel 文件路径不能为空");
+                        return;
+                    }
+                    Path file;
+                    try {
+                        file = Path.of(raw).toAbsolutePath();
+                    } catch (Exception e) {
+                        app.toastError("文件路径非法，请重新输入");
+                        return;
+                    }
+                    if (!Files.isRegularFile(file)) {
+                        app.toastError("文件不存在或不是普通文件，请检查路径");
+                        return;
+                    }
+                    String lower = file.getFileName().toString().toLowerCase(Locale.ROOT);
+                    if (!lower.endsWith(".xls") && !lower.endsWith(".xlsx")) {
+                        app.toastError("仅支持 .xls 或 .xlsx 格式的 Excel 文件");
+                        return;
+                    }
+                    app.runBackground(this, "解析 Excel 并匹配表",
+                            () -> app.bean(ExcelTableImportService.class).importFromFile(file, sourceConnId, schemaName),
+                            result -> {
+                                selected.clear();
+                                selected.addAll(result.matched());
+                                rebuild();
+                                String msg = "已勾选匹配的 " + result.matched().size() + " 张表";
+                                if (!result.ignored().isEmpty()) {
+                                    msg += "，忽略 " + result.ignored().size() + " 个未匹配项";
+                                }
+                                app.toast(msg);
+                            },
+                            t -> app.toastError(TuiApp.userMessage(t)));
+                }));
     }
 
     private void toggleCurrent() {

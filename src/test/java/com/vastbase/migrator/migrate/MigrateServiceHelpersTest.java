@@ -22,8 +22,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class MigrateServiceHelpersTest {
@@ -89,11 +87,11 @@ class MigrateServiceHelpersTest {
     }
 
     @Test
-    void runExternalClearsPreviousLogBeforeLaunch() throws Exception {
+    void runExternalAppendsToExistingLogAndSanitizesCommand() throws Exception {
         Path log = root.resolve("restore.log");
-        Files.writeString(log, "table t1 complete data imported !\n");
+        Files.writeString(log, "===== 表 t1 RESTORE =====\n");
         CommandRunner runner = mock(CommandRunner.class);
-        AtomicBoolean existedWhenLaunched = new AtomicBoolean(true);
+        AtomicBoolean existedWhenLaunched = new AtomicBoolean(false);
         when(runner.run(any(CommandRunner.CommandSpec.class))).thenAnswer(inv -> {
             CommandRunner.CommandSpec spec = inv.getArgument(0);
             existedWhenLaunched.set(Files.exists(spec.logFile()));
@@ -104,8 +102,8 @@ class MigrateServiceHelpersTest {
         service(runner, resolver()).runExternal(handle(logs), 7L, log, List.of("vb_restore", "-d", "appdb"),
                 60, Map.of("PGPASSWORD", "secret"), "secret\n", restoreTool());
 
-        assertThat(existedWhenLaunched).isFalse();
-        assertThat(Files.exists(log)).isFalse();
+        assertThat(existedWhenLaunched).isTrue();
+        assertThat(Files.readString(log)).contains("表 t1 RESTORE");
         assertThat(logs).anyMatch(l -> l.contains("执行命令"));
         assertThat(logs).noneMatch(l -> l.contains("secret"));
     }
@@ -154,54 +152,4 @@ class MigrateServiceHelpersTest {
                 .hasMessageContaining("执行失败");
     }
 
-    private Path dumpDir(String... dataFiles) throws Exception {
-        Path dir = Files.createDirectories(root.resolve("dump-" + System.nanoTime()));
-        Files.writeString(dir.resolve("toc.dat"), "PGDMP");
-        for (String f : dataFiles) {
-            Files.writeString(dir.resolve(f), "data");
-        }
-        return dir;
-    }
-
-    @Test
-    void validDumpDirAcceptsCompleteDumpMatchingToc() throws Exception {
-        Path dir = dumpDir("10.dat", "12.dat.gz");
-        CommandRunner runner = tocRunner(List.of(
-                "; Archive created",
-                "10; 1259 16384 TABLE DATA migtest t1 owner",
-                "11; 0 0 SEQUENCE SET migtest seq_t1 owner",
-                "12; 1259 16385 TABLE DATA migtest t2 owner"));
-
-        assertThat(service(runner, resolver()).validDumpDir(dir, root)).isTrue();
-    }
-
-    @Test
-    void validDumpDirRejectsMissingTableDataFile() throws Exception {
-        Path dir = dumpDir("10.dat.gz");
-        CommandRunner runner = tocRunner(List.of(
-                "10; 1259 16384 TABLE DATA migtest t1 owner",
-                "12; 1259 16385 TABLE DATA migtest t2 owner"));
-
-        assertThat(service(runner, resolver()).validDumpDir(dir, root)).isFalse();
-    }
-
-    @Test
-    void validDumpDirRejectsEmptyTocListingOrToolFailure() throws Exception {
-        Path dir = dumpDir("10.dat");
-        assertThat(service(tocRunner(List.of("; empty")), resolver()).validDumpDir(dir, root)).isFalse();
-
-        CommandRunner failed = mock(CommandRunner.class);
-        when(failed.run(any(CommandRunner.CommandSpec.class)))
-                .thenReturn(new CommandRunner.RunResult(1, false, false, 0));
-        assertThat(service(failed, resolver()).validDumpDir(dir, root)).isFalse();
-    }
-
-    @Test
-    void validDumpDirRejectsMissingTocWithoutRunningTool() throws Exception {
-        Path dir = Files.createDirectories(root.resolve("empty-dump"));
-        CommandRunner runner = mock(CommandRunner.class);
-
-        assertThat(service(runner, resolver()).validDumpDir(dir, root)).isFalse();
-        verify(runner, never()).run(any(CommandRunner.CommandSpec.class));
-    }
 }

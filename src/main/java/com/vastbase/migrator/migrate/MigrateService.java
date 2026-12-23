@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -31,24 +32,21 @@ import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
- * 二阶段迁移编排：创建/预检、dump→restore 两步执行、断点重试、单表重导、取消作废。
+ * 二阶段迁移编排：创建/预检、逐表 dump→restore→清理临时产物、断点重试、单表重导、取消作废。
  */
 @Service
 public class MigrateService {
 
     private static final long TOC_LIST_TIMEOUT_SECONDS = 60;
-    private static final Pattern TOC_ENTRY = Pattern.compile("^\\s*(\\d+);.*");
 
     private final JdbcTemplate jdbc;
     private final TaskService taskService;
@@ -180,11 +178,6 @@ public class MigrateService {
         if (count == null || count == 0) {
             throw new BusinessException(ResultCode.INTERNAL_ERROR, "表不在本次迁移范围内: " + table);
         }
-        Path base = baseDir(migrateTaskId);
-        Path dumpDir = base.resolve("dump");
-        if (!validDumpDir(dumpDir, base)) {
-            throw new BusinessException(ResultCode.INTERNAL_ERROR, "staging 中 dump 产物不存在或不可信，无法单表重导，请先执行完整重试");
-        }
         return submit(migrateTaskId, table, true);
     }
 
@@ -197,16 +190,13 @@ public class MigrateService {
             }
         });
         jdbc.update("UPDATE migrate_task SET task_id = ?, step = ? WHERE id = ?",
-                globalTaskId, singleTable == null ? "PENDING" : "RESTORING", migrateTaskId);
+                globalTaskId, singleTable == null ? "PENDING" : "DUMPING", migrateTaskId);
         return globalTaskId;
     }
 
     private void executeFull(TaskHandle handle, long migrateTaskId, boolean resume) {
         Path base = baseDir(migrateTaskId);
         Path dumpDir = base.resolve("dump");
-        Path invalidDir = base.resolve("dump.invalid");
-        Path dumpLog = base.resolve("dump.log");
-        Path restoreLog = base.resolve("restore.log");
 
         try {
             MigrateRow row = loadRow(migrateTaskId);
@@ -219,6 +209,7 @@ public class MigrateService {
             boolean explicitSelection = !selectedFilter.isEmpty();
             List<String> selected;
             Map<String, Long> sizes;
+            Integer existingProgress;
             try (Connection sc = catalog.open(source)) {
                 if (!catalog.schemaExists(sc, row.schemaName())) {
                     throw new IllegalStateException("源库 schema 不存在: " + row.schemaName());
@@ -235,42 +226,70 @@ public class MigrateService {
                     throw new IllegalStateException("schema " + row.schemaName() + " 下没有可迁移的表");
                 }
                 sizes = catalog.tableSizes(sc, row.schemaName());
-                prepareProgress(migrateTaskId, sc, row.schemaName(), selected, sizes);
-            }
-
-            // 断点判定：非重试、dump 无效或存在 .invalid 标记时清空重建
-            boolean skipDump;
-            if (!resume) {
-                cleanupQuietly(dumpDir);
-                cleanupQuietly(invalidDir);
-                skipDump = false;
-            } else {
-                if (Files.exists(invalidDir)) {
-                    cleanupQuietly(dumpDir);
-                    cleanupQuietly(invalidDir);
-                    skipDump = false;
-                } else {
-                    skipDump = validDumpDir(dumpDir, base);
+                existingProgress = jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM migrate_table_progress WHERE migrate_task_id = ?",
+                        Integer.class, migrateTaskId);
+                // 断点重试保留已有表级进度（用于跳过已完成的表），首次执行重建进度
+                if (!resume || existingProgress == null || existingProgress == 0) {
+                    prepareProgress(migrateTaskId, sc, row.schemaName(), selected, sizes);
                 }
             }
+            Set<String> alreadyRestored = new LinkedHashSet<>();
+            if (resume) {
+                alreadyRestored.addAll(jdbc.queryForList(
+                        "SELECT table_name FROM migrate_table_progress WHERE migrate_task_id = ? AND restore_status = 'DONE'",
+                        String.class, migrateTaskId));
+            }
 
-            if (!skipDump) {
+            // 按磁盘预算分批迁移：清理上次残留与日志，每批 dump 一次、逐表 restore，批结束后立即删除该批临时产物
+            cleanupQuietly(dumpDir);
+            cleanupQuietly(base.resolve("dump.invalid"));
+            Files.createDirectories(base);
+            Files.deleteIfExists(base.resolve("dump.log"));
+            Files.deleteIfExists(base.resolve("restore.log"));
+            Files.deleteIfExists(base.resolve("restore.list"));
+            if (resume) {
+                jdbc.update("UPDATE migrate_task SET step = 'DUMPING', dump_finished_at = NULL, restore_finished_at = NULL "
+                        + "WHERE id = ?", migrateTaskId);
+            } else {
+                jdbc.update("UPDATE migrate_task SET step = 'DUMPING', dump_started_at = ?, dump_finished_at = NULL, "
+                        + "restore_started_at = NULL, restore_finished_at = NULL, dump_size_bytes = 0 WHERE id = ?",
+                        now(), migrateTaskId);
+            }
+
+            int total = selected.size();
+            int doneBefore = 0;
+            List<String> pending = new ArrayList<>();
+            for (String table : selected) {
+                if (alreadyRestored.contains(table)) {
+                    doneBefore++;
+                    handle.appendLog("表 " + table + " 已完成导入，跳过");
+                } else {
+                    pending.add(table);
+                }
+            }
+            int batchNo = 0;
+            while (!pending.isEmpty()) {
                 if (handle.isCancelled()) {
+                    markCancelled(migrateTaskId, "dump");
                     return;
                 }
-                doDump(handle, row, source, sourcePassword, dumpDir, invalidDir, dumpLog,
-                        selected, excluded, explicitSelection);
-            } else {
-                handle.appendLog("检测到完整的 dump 产物，跳过 dump 步骤，直接进入 restore");
-                for (String t : selected) {
-                    updateProgressStatus(migrateTaskId, t, "dump_status", "DONE", null);
+                long budget = batchDiskBudget();
+                List<String> batch = takeNextBatch(pending, sizes, budget);
+                batchNo++;
+                handle.appendLog("批次 " + batchNo + "（磁盘预算 " + PrecheckService.humanSize(budget) + "，共 "
+                        + batch.size() + " 张表）：" + String.join(", ", batch));
+                boolean completed = migrateBatch(handle, row, source, sourcePassword, target, targetPassword,
+                        base, dumpDir, batch, batchNo, doneBefore, total);
+                if (!completed) {
+                    return;
                 }
+                doneBefore += batch.size();
             }
-            if (handle.isCancelled()) {
-                return;
-            }
-
-            doRestore(handle, row, source, target, targetPassword, dumpDir, invalidDir, restoreLog, selected);
+            jdbc.update("UPDATE migrate_task SET step = 'DONE', restore_finished_at = ? WHERE id = ?",
+                    now(), migrateTaskId);
+            handle.updateProgress("DONE");
+            handle.appendLog("迁移完成，共处理 " + total + " 张表，分为 " + batchNo + " 批");
         } catch (Exception e) {
             String msg = UserFriendlyError.toUserMessage(e);
             handle.appendLog("迁移失败: " + msg);
@@ -281,89 +300,160 @@ public class MigrateService {
         }
     }
 
-    private void doDump(TaskHandle handle, MigrateRow row, DbConnection source, String password,
-                        Path dumpDir, Path invalidDir, Path dumpLog, List<String> selected,
-                        List<String> excluded, boolean explicitSelection) throws Exception {
-        jdbc.update("UPDATE migrate_task SET step = 'DUMPING', dump_started_at = ?, dump_finished_at = NULL, "
-                + "dump_size_bytes = NULL WHERE id = ?", now(), row.id());
-        handle.updateProgress("DUMPING");
-        cleanupQuietly(dumpDir);
-        cleanupQuietly(invalidDir);
-        Files.createDirectories(dumpDir.getParent());
-
-        VastbaseToolResolver.ToolInfo tool = toolResolver.resolveDump();
-        if (!tool.available()) {
-            throw new IllegalStateException(tool.message());
+    /** 按 staging 当前可用空间计算单批 dump 的磁盘预算（预留 20% 余量，避免写满磁盘） */
+    long batchDiskBudget() {
+        try {
+            Path root = stagingManager.getStagingRoot();
+            Files.createDirectories(root);
+            long usable = Files.getFileStore(root).getUsableSpace();
+            return Math.max(0L, usable - usable / 5);
+        } catch (IOException e) {
+            throw new IllegalStateException("读取 staging 可用磁盘空间失败，请检查磁盘状态后重试");
         }
-        List<String> command = buildDumpCommand(tool, source, row.schemaName(), row.parallelism(), dumpDir,
-                selected, excluded, explicitSelection);
-        Map<String, String> secrets = Map.of("PGPASSWORD", password);
-        CommandRunner.RunResult result = runExternal(handle, row.id(), dumpLog, command,
-                properties.getDumpTimeoutSeconds(), secrets, password + "\n", tool);
-
-        if (result.cancelled()) {
-            invalidateDump(dumpDir, invalidDir);
-            markCancelled(row.id(), "dump");
-            return;
-        }
-        if (result.timedOut() || result.exitCode() != 0) {
-            invalidateDump(dumpDir, invalidDir);
-            String error = result.timedOut()
-                    ? "vb_dump 执行超时（超过 " + properties.getDumpTimeoutSeconds() + " 秒）"
-                    : "vb_dump 执行失败（退出码 " + result.exitCode() + "），请查看 dump.log";
-            jdbc.update("UPDATE migrate_table_progress SET dump_status = 'FAILED', error = ? "
-                    + "WHERE migrate_task_id = ?", error, row.id());
-            throw new IllegalStateException(error);
-        }
-
-        long size = directorySize(dumpDir);
-        jdbc.update("UPDATE migrate_task SET dump_finished_at = ?, dump_size_bytes = ?, dump_dir = ? WHERE id = ?",
-                now(), size, dumpDir.toAbsolutePath().toString(), row.id());
-        jdbc.update("UPDATE migrate_table_progress SET dump_status = 'DONE', error = NULL WHERE migrate_task_id = ?",
-                row.id());
-        handle.appendLog("dump 完成，产物大小 " + PrecheckService.humanSize(size));
     }
 
-    private void doRestore(TaskHandle handle, MigrateRow row, DbConnection source, DbConnection target,
-                           String password, Path dumpDir, Path invalidDir, Path restoreLog,
-                           List<String> selected) throws Exception {
-        jdbc.update("UPDATE migrate_task SET step = 'RESTORING', restore_started_at = ?, restore_finished_at = NULL "
-                + "WHERE id = ?", now(), row.id());
-        handle.updateProgress("RESTORING");
+    /**
+     * 从待处理表列表中按估算大小切出下一批：累计估算大小不超过预算；超大表或大小未知的表独占一批。
+     */
+    static List<String> takeNextBatch(List<String> remaining, Map<String, Long> sizes, long budget) {
+        List<String> batch = new ArrayList<>();
+        long acc = 0;
+        Iterator<String> it = remaining.iterator();
+        while (it.hasNext()) {
+            String table = it.next();
+            Long raw = sizes.get(table);
+            long est = raw == null ? Long.MAX_VALUE : Math.max(0L, raw);
+            if (!batch.isEmpty() && est > budget - acc) {
+                break;
+            }
+            batch.add(table);
+            it.remove();
+            if (est > budget) {
+                break;
+            }
+            acc += est;
+        }
+        return batch;
+    }
 
-        VastbaseToolResolver.ToolInfo tool = toolResolver.resolveRestore();
-        if (!tool.available()) {
-            throw new IllegalStateException(tool.message());
+    /**
+     * 批次迁移：一次 vb_dump 导出整批表 → 逐表清空与 restore → 批结束清理该批 dump 临时产物。
+     * 返回 false 表示任务已取消；失败时抛出异常由调用方终止任务。
+     */
+    boolean migrateBatch(TaskHandle handle, MigrateRow row, DbConnection source, String sourcePassword,
+                         DbConnection target, String targetPassword, Path base, Path dumpDir,
+                         List<String> tables, int batchNo, int doneBefore, int totalTables) throws Exception {
+        long migrateTaskId = row.id();
+        Path dumpLog = base.resolve("dump.log");
+        Path restoreLog = base.resolve("restore.log");
+        String tableList = String.join(", ", tables);
+        handle.updateProgress("DUMPING [批次 " + batchNo + "] " + abbreviateTables(tables)
+                + " (" + (doneBefore + tables.size()) + "/" + totalTables + ")");
+        jdbc.update("UPDATE migrate_task SET step = 'DUMPING' WHERE id = ?", migrateTaskId);
+        for (String table : tables) {
+            jdbc.update("UPDATE migrate_table_progress SET dump_status = 'RUNNING', restore_status = 'PENDING', error = NULL "
+                    + "WHERE migrate_task_id = ? AND table_name = ?", migrateTaskId, table);
         }
-        Path tocList = buildFilteredToc(handle, dumpDir, tool, dumpDir.getParent());
-        // data-only dump 中 SEQUENCE SET 条目在 Vastbase 9.2 归包中不带 schema 限定，统一过滤后由程序同步序列值
-        if (row.cleanBeforeRestore()) {
-            truncateTables(handle, target, row.schemaName(), selected);
-        }
-        List<String> command = buildRestoreCommand(tool, target, row.schemaName(), row.parallelism(), dumpDir, null, tocList);
-        Map<String, String> secrets = Map.of("PGPASSWORD", password);
-        CommandRunner.RunResult result = runExternal(handle, row.id(), restoreLog, command,
-                properties.getRestoreTimeoutSeconds(), secrets, password + "\n", tool);
+        cleanupQuietly(dumpDir);
+        Files.createDirectories(base);
+        try {
+            appendLogLine(dumpLog, "===== 批次 " + batchNo + " DUMP: " + tableList + " (共 " + tables.size() + " 张) =====\n");
+            VastbaseToolResolver.ToolInfo dumpTool = toolResolver.resolveDump();
+            if (!dumpTool.available()) {
+                throw new IllegalStateException(dumpTool.message());
+            }
+            List<String> dumpCommand = buildDumpCommand(dumpTool, source, row.schemaName(), row.parallelism(), dumpDir,
+                    tables, List.of(), true);
+            Map<String, String> sourceSecrets = Map.of("PGPASSWORD", sourcePassword);
+            CommandRunner.RunResult dumpResult = runExternal(handle, migrateTaskId, dumpLog, dumpCommand,
+                    properties.getDumpTimeoutSeconds(), sourceSecrets, sourcePassword + "\n", dumpTool);
+            if (dumpResult.cancelled()) {
+                markCancelled(migrateTaskId, "dump");
+                return false;
+            }
+            if (dumpResult.timedOut() || dumpResult.exitCode() != 0) {
+                String error = dumpResult.timedOut()
+                        ? "vb_dump 执行超时（超过 " + properties.getDumpTimeoutSeconds() + " 秒）"
+                        : "vb_dump 执行失败（退出码 " + dumpResult.exitCode() + "），请查看 dump.log";
+                for (String table : tables) {
+                    updateProgressStatus(migrateTaskId, table, "dump_status", "FAILED", error);
+                }
+                throw new IllegalStateException(error);
+            }
+            long size = directorySize(dumpDir);
+            for (String table : tables) {
+                jdbc.update("UPDATE migrate_table_progress SET dump_status = 'DONE', error = NULL "
+                        + "WHERE migrate_task_id = ? AND table_name = ?", migrateTaskId, table);
+            }
+            jdbc.update("UPDATE migrate_task SET dump_size_bytes = COALESCE(dump_size_bytes, 0) + ?, dump_dir = ?, "
+                    + "dump_finished_at = ? WHERE id = ?", size, dumpDir.toAbsolutePath().toString(), now(), migrateTaskId);
+            handle.appendLog("批次 " + batchNo + " dump 完成（" + tables.size() + " 张表），产物大小 "
+                    + PrecheckService.humanSize(size));
 
-        RestoreLogParser.Parsed parsed = RestoreLogParser.parse(restoreLog);
-        if (result.cancelled()) {
-            invalidateDump(dumpDir, invalidDir);
-            markCancelled(row.id(), "restore");
-            return;
+            int offset = 0;
+            for (String table : tables) {
+                offset++;
+                if (handle.isCancelled()) {
+                    markCancelled(migrateTaskId, "dump");
+                    return false;
+                }
+                int index = doneBefore + offset;
+                handle.updateProgress("RESTORING " + table + " (" + index + "/" + totalTables + ")");
+                jdbc.update("UPDATE migrate_task SET step = 'RESTORING', "
+                        + "restore_started_at = COALESCE(restore_started_at, ?) WHERE id = ?", now(), migrateTaskId);
+                VastbaseToolResolver.ToolInfo restoreTool = toolResolver.resolveRestore();
+                if (!restoreTool.available()) {
+                    throw new IllegalStateException(restoreTool.message());
+                }
+                // data-only dump 中 SEQUENCE SET 条目在 Vastbase 9.2 归包中不带 schema 限定，统一过滤后由程序同步序列值
+                Path tocList = buildFilteredToc(handle, dumpDir, restoreTool, base);
+                if (row.cleanBeforeRestore()) {
+                    truncateTables(handle, target, row.schemaName(), List.of(table));
+                }
+                appendLogLine(restoreLog, "===== 表 " + table + " RESTORE (" + index + "/" + totalTables + ") =====\n");
+                List<String> restoreCommand = buildRestoreCommand(restoreTool, target, row.schemaName(), dumpDir, table, tocList);
+                Map<String, String> targetSecrets = Map.of("PGPASSWORD", targetPassword);
+                CommandRunner.RunResult restoreResult = runExternal(handle, migrateTaskId, restoreLog, restoreCommand,
+                        properties.getRestoreTimeoutSeconds(), targetSecrets, targetPassword + "\n", restoreTool);
+                RestoreLogParser.Parsed parsed = RestoreLogParser.parse(restoreLog);
+                if (restoreResult.cancelled()) {
+                    markCancelled(migrateTaskId, "restore");
+                    return false;
+                }
+                String parsedStatus = findStatus(parsed, table);
+                if (restoreResult.timedOut() || restoreResult.exitCode() != 0) {
+                    String error = restoreResult.timedOut()
+                            ? "vb_restore 执行超时（超过 " + properties.getRestoreTimeoutSeconds() + " 秒）"
+                            : "vb_restore 执行失败（退出码 " + restoreResult.exitCode() + "），请查看 restore.log";
+                    if ("DONE".equals(parsedStatus)) {
+                        updateProgressStatus(migrateTaskId, table, "restore_status", "DONE", null);
+                    } else {
+                        updateProgressStatus(migrateTaskId, table, "restore_status", "FAILED", error);
+                    }
+                    throw new IllegalStateException(error);
+                }
+                syncSequences(handle, source, target, row.schemaName(), List.of(table));
+                String status = "DONE".equals(parsedStatus) ? "DONE" : "UNKNOWN";
+                String detailError = "DONE".equals(status) ? null : "restore 日志中未识别到该表完成标记";
+                updateProgressStatus(migrateTaskId, table, "restore_status", status, detailError);
+                jdbc.update("UPDATE migrate_task SET restore_finished_at = ? WHERE id = ?", now(), migrateTaskId);
+                handle.appendLog("表 " + table + " restore 完成");
+            }
+            return true;
+        } finally {
+            // 每批处理结束（无论成功、失败或取消）都清理临时 dump 产物，避免磁盘占用累积
+            cleanupQuietly(dumpDir);
+            cleanupQuietly(base.resolve("restore.list"));
+            cleanupQuietly(base.resolve("restore-toc.log"));
+            cleanupQuietly(base.resolve("dump-validate.log"));
         }
-        if (result.timedOut() || result.exitCode() != 0) {
-            String error = result.timedOut()
-                    ? "vb_restore 执行超时（超过 " + properties.getRestoreTimeoutSeconds() + " 秒）"
-                    : "vb_restore 执行失败（退出码 " + result.exitCode() + "），请查看 restore.log";
-            applyRestoreStatuses(row.id(), selected, parsed, false, error);
-            throw new IllegalStateException(error);
+    }
+
+    private static String abbreviateTables(List<String> tables) {
+        if (tables.size() <= 3) {
+            return String.join(", ", tables);
         }
-        syncSequences(handle, source, target, row.schemaName(), selected);
-        applyRestoreStatuses(row.id(), selected, parsed, true, null);
-        jdbc.update("UPDATE migrate_task SET step = 'DONE', restore_finished_at = ? WHERE id = ?",
-                now(), row.id());
-        handle.updateProgress("DONE");
-        handle.appendLog("restore 完成，表级导入状态已更新");
+        return String.join(", ", tables.subList(0, 3)) + " 等 " + tables.size() + " 张";
     }
 
     private void executeSingleTable(TaskHandle handle, long migrateTaskId, String table) {
@@ -371,41 +461,22 @@ public class MigrateService {
             MigrateRow row = loadRow(migrateTaskId);
             DbConnection source = connectionService.get(row.sourceConnId());
             DbConnection target = connectionService.get(row.targetConnId());
-            String password = catalog.plainPassword(target);
+            String sourcePassword = catalog.plainPassword(source);
+            String targetPassword = catalog.plainPassword(target);
             Path base = baseDir(migrateTaskId);
             Path dumpDir = base.resolve("dump");
-            Path restoreLog = base.resolve("restore.log");
-            if (!validDumpDir(dumpDir, base)) {
-                throw new IllegalStateException("staging 中 dump 产物不存在或不可信，无法单表重导");
-            }
-            VastbaseToolResolver.ToolInfo tool = toolResolver.resolveRestore();
-            if (!tool.available()) {
-                throw new IllegalStateException("vb_restore 不可用，单表重导降级为整步重跑：" + tool.message());
-            }
-            Path tocList = buildFilteredToc(handle, dumpDir, tool, base);
-            if (row.cleanBeforeRestore()) {
-                truncateTables(handle, target, row.schemaName(), List.of(table));
-            }
-            List<String> command = buildRestoreCommand(tool, target, row.schemaName(), 1, dumpDir, table, tocList);
-            Map<String, String> secrets = Map.of("PGPASSWORD", password);
-            handle.updateProgress("RESTORING " + table);
-            CommandRunner.RunResult result = runExternal(handle, migrateTaskId, restoreLog, command,
-                    properties.getRestoreTimeoutSeconds(), secrets, password + "\n", tool);
-            if (result.cancelled()) {
-                markCancelled(migrateTaskId, "restore");
+            Files.createDirectories(base);
+            cleanupQuietly(dumpDir);
+            Files.deleteIfExists(base.resolve("dump.log"));
+            Files.deleteIfExists(base.resolve("restore.log"));
+            Files.deleteIfExists(base.resolve("restore.list"));
+            boolean completed = migrateBatch(handle, row, source, sourcePassword, target, targetPassword,
+                    base, dumpDir, List.of(table), 1, 0, 1);
+            if (!completed) {
                 return;
             }
-            RestoreLogParser.Parsed parsed = RestoreLogParser.parse(restoreLog);
-            if (result.timedOut() || result.exitCode() != 0) {
-                String error = "单表重导 vb_restore 失败（退出码 " + result.exitCode() + "），请查看 restore.log";
-                updateProgressStatus(migrateTaskId, table, "restore_status", "FAILED", error);
-                throw new IllegalStateException(error);
-            }
-            syncSequences(handle, source, target, row.schemaName(), List.of(table));
-            String parsedStatus = findStatus(parsed, table);
-            String status = "DONE".equals(parsedStatus) ? "DONE" : "UNKNOWN";
-            updateProgressStatus(migrateTaskId, table, "restore_status", status, null);
-            jdbc.update("UPDATE migrate_task SET step = 'DONE' WHERE id = ?", migrateTaskId);
+            jdbc.update("UPDATE migrate_task SET step = 'DONE', restore_finished_at = ? WHERE id = ?",
+                    now(), migrateTaskId);
             handle.updateProgress("DONE");
             handle.appendLog("单表重导完成: " + table);
         } catch (Exception e) {
@@ -450,8 +521,7 @@ public class MigrateService {
     }
 
     private List<String> buildRestoreCommand(VastbaseToolResolver.ToolInfo tool, DbConnection target,
-                                             String schema, int parallelism, Path dumpDir,
-                                             String singleTable, Path tocList) {
+                                             String schema, Path dumpDir, String table, Path tocList) {
         Map<String, String> vars = new HashMap<>();
         vars.put("vbRestorePath", tool.path().toString());
         vars.put("host", target.getHost());
@@ -459,25 +529,31 @@ public class MigrateService {
         vars.put("user", target.getUsername());
         vars.put("database", target.getDatabase());
         vars.put("schema", schema);
-        vars.put("parallelism", String.valueOf(parallelism));
         vars.put("dumpDir", dumpDir.toAbsolutePath().toString());
-        vars.put("table", singleTable == null ? "" : singleTable);
+        vars.put("table", table);
         Map<String, List<String>> listVars = new HashMap<>();
         listVars.put("listArgs", tocList == null ? List.of() : List.of("-L", tocList.toAbsolutePath().toString()));
-        String template = singleTable == null ? properties.getRestoreTemplate() : properties.getRestoreTableTemplate();
-        return CommandTemplateRenderer.render(template, vars, listVars);
+        return CommandTemplateRenderer.render(properties.getRestoreTableTemplate(), vars, listVars);
     }
 
-    /** 执行外部命令：每次尝试前清空日志，避免重试时解析或展示到上一次尝试的残留内容 */
+    /** 执行外部命令：日志由调用方在每次执行尝试开始时清空，逐表执行时向同一日志追加 */
     CommandRunner.RunResult runExternal(TaskHandle handle, long migrateTaskId, Path logFile,
                                         List<String> command, long timeoutSeconds,
                                         Map<String, String> secrets, String stdin,
                                         VastbaseToolResolver.ToolInfo tool) throws IOException {
-        Files.deleteIfExists(logFile);
         saveCommand(handle, migrateTaskId, command, secrets);
         return commandRunner.run(new CommandRunner.CommandSpec(
                 command, Map.of(), logFile, timeoutSeconds, handle::isCancelled, secrets, stdin,
                 pb -> toolResolver.applyToolEnvironment(pb, tool)));
+    }
+
+    private static void appendLogLine(Path logFile, String line) {
+        try {
+            Files.writeString(logFile, line, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (IOException ignored) {
+            // 分隔日志写入失败不影响命令执行
+        }
     }
 
     /** 从 dump 目录生成 restore TOC 列表，剔除 Vastbase 9.2 包中不带 schema 限定的 SEQUENCE SET 条目 */
@@ -622,34 +698,6 @@ public class MigrateService {
         handle.appendLog("执行命令: " + text);
     }
 
-    private void applyRestoreStatuses(long migrateTaskId, List<String> tables,
-                                      RestoreLogParser.Parsed parsed, boolean success, String error) {
-        Map<String, String> statusByTable = new HashMap<>();
-        parsed.tableStatuses().forEach((k, v) -> statusByTable.put(k.toLowerCase(Locale.ROOT), v));
-        String errorText = error != null ? error : "vb_restore 执行失败，请查看 restore 日志获取详细信息";
-        for (String table : tables) {
-            String parsedStatus = statusByTable.get(table.toLowerCase(Locale.ROOT));
-            String status;
-            String detailError = null;
-            if (success) {
-                if ("DONE".equals(parsedStatus)) {
-                    status = "DONE";
-                } else {
-                    status = "UNKNOWN";
-                    detailError = "restore 日志中未识别到该表完成标记";
-                }
-            } else {
-                if ("DONE".equals(parsedStatus)) {
-                    status = "DONE";
-                } else {
-                    status = "FAILED";
-                    detailError = errorText;
-                }
-            }
-            updateProgressStatus(migrateTaskId, table, "restore_status", status, detailError);
-        }
-    }
-
     private String findStatus(RestoreLogParser.Parsed parsed, String table) {
         for (Map.Entry<String, String> e : parsed.tableStatuses().entrySet()) {
             if (e.getKey().equalsIgnoreCase(table)) {
@@ -681,66 +729,12 @@ public class MigrateService {
         }
     }
 
-    private void invalidateDump(Path dumpDir, Path invalidDir) {
-        try {
-            cleanupQuietly(invalidDir);
-            if (Files.exists(dumpDir)) {
-                Files.move(dumpDir, invalidDir);
-            }
-        } catch (Exception ignored) {
-            cleanupQuietly(dumpDir);
-        }
-    }
-
     private void markCancelled(long migrateTaskId, String phase) {
         jdbc.update("UPDATE migrate_task SET step = 'CANCELLED' WHERE id = ?", migrateTaskId);
         jdbc.update("UPDATE migrate_table_progress SET dump_status = CASE WHEN dump_status = 'DONE' THEN dump_status ELSE 'FAILED' END, "
                 + "restore_status = CASE WHEN restore_status = 'DONE' THEN restore_status ELSE 'FAILED' END, "
                 + "error = COALESCE(error, ?) WHERE migrate_task_id = ?",
                 "任务已取消（" + phase + "）", migrateTaskId);
-    }
-
-    /**
-     * dump 产物完整性判定：toc.dat 存在且非空，并通过 vb_restore -l 校验每条 TABLE DATA 条目均有对应产物文件。
-     * 判定失败时调用方清理重建 dump，避免不完整产物被断点重试误用。
-     */
-    boolean validDumpDir(Path dumpDir, Path workDir) {
-        if (!Files.isDirectory(dumpDir)) {
-            return false;
-        }
-        Path toc = dumpDir.resolve("toc.dat");
-        try {
-            if (!Files.isRegularFile(toc) || Files.size(toc) <= 0) {
-                return false;
-            }
-        } catch (IOException e) {
-            return false;
-        }
-        VastbaseToolResolver.ToolInfo tool = toolResolver.resolveRestore();
-        if (!tool.available()) {
-            return false;
-        }
-        try {
-            String output = listToc(dumpDir, tool, workDir.resolve("dump-validate.log"), () -> false);
-            int entries = 0;
-            for (String line : output.split("\\R")) {
-                Matcher m = TOC_ENTRY.matcher(line);
-                if (!m.matches()) {
-                    continue;
-                }
-                entries++;
-                if (line.contains(" TABLE DATA ")) {
-                    String dumpId = m.group(1);
-                    if (!Files.isRegularFile(dumpDir.resolve(dumpId + ".dat"))
-                            && !Files.isRegularFile(dumpDir.resolve(dumpId + ".dat.gz"))) {
-                        return false;
-                    }
-                }
-            }
-            return entries > 0;
-        } catch (Exception e) {
-            return false;
-        }
     }
 
     private long directorySize(Path dir) {
@@ -1011,7 +1005,7 @@ public class MigrateService {
         return ts == null ? null : ts.toLocalDateTime();
     }
 
-    private record MigrateRow(long id, long sourceConnId, long targetConnId, Long taskId,
+    record MigrateRow(long id, long sourceConnId, long targetConnId, Long taskId,
                               String schemaName, String tableFilter, int parallelism,
                               boolean cleanBeforeRestore, String dumpDir, String step,
                               Long dumpSizeBytes, Timestamp dumpStartedAt, Timestamp dumpFinishedAt,

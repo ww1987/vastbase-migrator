@@ -1,6 +1,9 @@
 package com.vastbase.migrator.migrate;
 
 import com.vastbase.migrator.common.ApiResponse;
+import com.vastbase.migrator.common.BusinessException;
+import com.vastbase.migrator.common.ResultCode;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -8,7 +11,10 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,9 +24,11 @@ import java.util.Map;
 public class MigrateController {
 
     private final MigrateService migrateService;
+    private final ExcelTableImportService excelTableImportService;
 
-    public MigrateController(MigrateService migrateService) {
+    public MigrateController(MigrateService migrateService, ExcelTableImportService excelTableImportService) {
         this.migrateService = migrateService;
+        this.excelTableImportService = excelTableImportService;
     }
 
     public static class CreateRequest {
@@ -109,6 +117,26 @@ public class MigrateController {
     @GetMapping
     public ApiResponse<List<Map<String, Object>>> list() {
         return ApiResponse.ok(migrateService.list());
+    }
+
+    @PostMapping(value = "/import-excel", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ApiResponse<Map<String, Object>> importExcel(@RequestParam("file") MultipartFile file,
+                                                       @RequestParam long sourceConnId,
+                                                       @RequestParam String schemaName) {
+        if (file == null || file.isEmpty()) {
+            throw new BusinessException(ResultCode.INTERNAL_ERROR, "请上传非空的 Excel 文件");
+        }
+        ExcelTableImportService.ImportResult result;
+        try (InputStream in = file.getInputStream()) {
+            result = excelTableImportService.importFromStream(in, sourceConnId, schemaName);
+        } catch (IOException e) {
+            throw new BusinessException(ResultCode.INTERNAL_ERROR, "读取上传文件失败，请重试");
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("matched", result.matched());
+        data.put("ignored", result.ignored());
+        data.put("totalRows", result.totalRows());
+        return ApiResponse.ok(data);
     }
 
     @GetMapping("/source-tables")

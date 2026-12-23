@@ -12,6 +12,14 @@ export function listSourceTables(sourceConnId, schemaName) {
   return http.get('/migrate-tasks/source-tables', { params: { sourceConnId, schemaName } })
 }
 
+export function importExcelTables(file, sourceConnId, schemaName) {
+  const form = new FormData()
+  form.append('file', file)
+  form.append('sourceConnId', sourceConnId)
+  form.append('schemaName', schemaName)
+  return http.post('/migrate-tasks/import-excel', form, { timeout: 60000 })
+}
+
 export function startMigrateTask(id) {
   return http.post(`/migrate-tasks/${id}/start`)
 }
